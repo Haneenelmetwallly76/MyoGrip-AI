@@ -27,10 +27,10 @@ from utils import ensure_dirs, set_seed
 
 
 # ==============================================================================
-# 1. أدوات الفلترة والبث الحي للهاردوير (Real-Time Hardware Stream Utilities)
+# 1. Real-Time Hardware Filtering, Dynamic Channel Adaptation & Streaming
 # ==============================================================================
 def build_myo_filter_coeffs(fs: float = float(SAMPLING_RATE_HZ)):
-    """بناء معاملات الفلاتر السببية (50Hz Notch + 20-90Hz Bandpass)."""
+    """Build causal filter coefficients (50 Hz IIR notch + 20-90 Hz 4th-order Butterworth bandpass)."""
     w0 = 50.0 / (fs / 2.0)
     b_notch, a_notch = iirnotch(w0, Q=30.0)
 
@@ -41,17 +41,79 @@ def build_myo_filter_coeffs(fs: float = float(SAMPLING_RATE_HZ)):
 
 
 def apply_myo_filters(emg_data: np.ndarray, fs: float = float(SAMPLING_RATE_HZ)) -> np.ndarray:
-    """فلترة سببية لإشارة sEMG كاملة أو نافذة مستقلة."""
+    """Apply causal 50 Hz notch and 20-90 Hz bandpass filtering along the time axis (axis=0)."""
     (b_notch, a_notch), (b_band, a_band) = build_myo_filter_coeffs(fs)
     emg_filtered = lfilter(b_notch, a_notch, emg_data, axis=0)
     emg_filtered = lfilter(b_band, a_band, emg_filtered, axis=0)
     return emg_filtered
 
 
+def adapt_channels(raw_emg: np.ndarray, target_channels: int = NUM_CHANNELS) -> np.ndarray:
+    """
+    Dynamically map an incoming sEMG array of shape (T, S_in) from any sensor
+    count (S_in >= 1) to the fixed target_channels expected by Metric_ContinualNet.
+
+    Uses vectorized 1D linear spatial interpolation across the sensor axis to
+    preserve spatial continuity and avoid zero-padding artifacts.
+    """
+    arr = np.asarray(raw_emg, dtype=np.float64)
+    if arr.ndim == 1:
+        arr = arr[None, :]
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2D sEMG window (T, C), got shape {arr.shape}")
+
+    _, s_in = arr.shape
+    if s_in < 1:
+        raise ValueError("Input sEMG window must contain at least 1 sensor channel.")
+
+    if s_in == target_channels:
+        return arr
+
+    if s_in == 1:
+        return np.repeat(arr, target_channels, axis=1)
+
+    src_pos = np.linspace(0.0, s_in - 1.0, target_channels)
+    low = np.floor(src_pos).astype(int)
+    high = np.clip(low + 1, 0, s_in - 1)
+    weight = (src_pos - low)[None, :]
+
+    return (1.0 - weight) * arr[:, low] + weight * arr[:, high]
+
+
+def preprocess_runtime_window(
+    raw_emg: np.ndarray,
+    fs: float = float(SAMPLING_RATE_HZ),
+    target_channels: int = NUM_CHANNELS,
+    scaler: StandardScaler = None,
+    std_floor: float = 1e-3,
+) -> np.ndarray:
+    """
+    Hardware-agnostic preprocessing pipeline for single-window runtime inference
+    (e.g., ai_service POST /predict):
+    1. Apply causal 50 Hz notch and 20-90 Hz bandpass filtering on native channels.
+    2. Dynamically adapt incoming sensor count (S_in -> target_channels).
+    3. Standardize amplitude distribution using a calibrated scaler or safe fallback Z-score.
+    """
+    arr = np.asarray(raw_emg, dtype=np.float64)
+    filtered_native = apply_myo_filters(arr, fs=fs)
+    adapted = adapt_channels(filtered_native, target_channels=target_channels)
+
+    if scaler is not None:
+        return scaler.transform(adapted)
+
+    mean = np.mean(adapted, axis=0, keepdims=True)
+    std = np.maximum(np.std(adapted, axis=0, keepdims=True), std_floor)
+    return (adapted - mean) / std
+
+
 class LiveEMGBuffer:
     """
-    مخزن دائري (Ring Buffer) لاستقبال عينات السنسور الحية على الهاردوير،
-    وفلترتها بشكل متصل بدون تشويه حواف الباكتات، وإخراج نافذة (200, 8) كل STEP_SIZE.
+    Hardware-agnostic ring buffer for live sEMG streaming.
+
+    Dynamically adapts any incoming sensor channel count to `num_channels`,
+    maintains continuous causal filter states (`zi`) across packets to prevent
+    edge artifacts, and emits a standardized window of shape (1, window_size, num_channels)
+    every `step_size` samples.
     """
 
     def __init__(
@@ -61,11 +123,13 @@ class LiveEMGBuffer:
         num_channels: int = NUM_CHANNELS,
         fs: float = float(SAMPLING_RATE_HZ),
         scaler: StandardScaler = None,
+        std_floor: float = 1e-3,
     ):
         self.window_size = window_size
         self.step_size = step_size
         self.num_channels = num_channels
         self.scaler = scaler
+        self.std_floor = std_floor
 
         (self.b_notch, self.a_notch), (self.b_band, self.a_band) = build_myo_filter_coeffs(fs)
         self.zi_notch = np.tile(lfilter_zi(self.b_notch, self.a_notch)[:, None], (1, num_channels))
@@ -75,18 +139,27 @@ class LiveEMGBuffer:
         self.samples_received = 0
         self.samples_since_last_step = 0
 
+    def reset(self):
+        """Reset filter states and ring buffer contents."""
+        self.zi_notch = np.tile(lfilter_zi(self.b_notch, self.a_notch)[:, None], (1, self.num_channels))
+        self.zi_band = np.tile(lfilter_zi(self.b_band, self.a_band)[:, None], (1, self.num_channels))
+        self.buffer.fill(0.0)
+        self.samples_received = 0
+        self.samples_since_last_step = 0
+
     def push_samples(self, raw_chunk: np.ndarray):
         """
-        إدخال باكت جديد من السنسور (الشكل: N x 8 أو 8 للعينة الواحدة).
-        يُرجع مصفوفة جاهزة (1, 200, 8) عند اكتمال خطوة التحديث، أو None إذا لم تكتمل.
+        Push a new sensor packet of shape (N, S_in) or (S_in,) for a single sample.
+        Returns a ready window of shape (1, window_size, num_channels) once a step
+        completes, or None otherwise.
         """
-        chunk = np.asarray(raw_chunk, dtype=np.float32)
-        if chunk.ndim == 1:
-            chunk = chunk[None, :]
+        # Dynamically map any hardware channel count to the model's fixed channel count
+        chunk = adapt_channels(raw_chunk, target_channels=self.num_channels)
 
-        # فلترة متصلة تحافظ على حالة الفلتر (zi) بين الباكتات المتتالية
+        # Continuous causal filtering preserving state (zi) across packets
         filt_chunk, self.zi_notch = lfilter(self.b_notch, self.a_notch, chunk, axis=0, zi=self.zi_notch)
         filt_chunk, self.zi_band = lfilter(self.b_band, self.a_band, filt_chunk, axis=0, zi=self.zi_band)
+        filt_chunk = filt_chunk.astype(np.float32)
 
         n_new = len(filt_chunk)
         if n_new >= self.window_size:
@@ -103,24 +176,34 @@ class LiveEMGBuffer:
             win = self.buffer.copy()
             if self.scaler is not None:
                 win = self.scaler.transform(win)
+            else:
+                mean = np.mean(win, axis=0, keepdims=True)
+                std = np.maximum(np.std(win, axis=0, keepdims=True), self.std_floor)
+                win = (win - mean) / std
             return win[None, :, :].astype(np.float32)
 
         return None
 
 
-def calibrate_live_scaler(calibration_raw_emg: np.ndarray, fs: float = float(SAMPLING_RATE_HZ)) -> StandardScaler:
+def calibrate_live_scaler(
+    calibration_raw_emg: np.ndarray,
+    fs: float = float(SAMPLING_RATE_HZ),
+    target_channels: int = NUM_CHANNELS,
+) -> StandardScaler:
     """
-    معايرة سريعة على الهاردوير عند ارتداء السوار لأول مرة (5-10 ثوانٍ من الإشارة الحية)
-    لتكييف التطبيع مع مقاومة جلد المستخدم الجديد.
+    Quick on-device calibration (5-10 seconds of live sEMG upon donning the
+    prosthetic sensors) to align per-channel normalization to the current user
+    and hardware sensor count.
     """
-    filtered = apply_myo_filters(calibration_raw_emg[:, :NUM_CHANNELS], fs=fs)
+    filtered = apply_myo_filters(np.asarray(calibration_raw_emg, dtype=np.float64), fs=fs)
+    adapted = adapt_channels(filtered, target_channels=target_channels)
     live_scaler = StandardScaler()
-    live_scaler.fit(filtered)
+    live_scaler.fit(adapted)
     return live_scaler
 
 
 # ==============================================================================
-# 2. أدوات تحميل وتجهيز بيانات NinaPro للتدريب والتقييم الأوفلاين
+# 2. Offline NinaPro DB5 Dataset Loading & Zero-Leakage Preprocessing
 # ==============================================================================
 def resolve_dataset_dir(preferred_paths, keyword: str) -> str:
     for path in preferred_paths:
@@ -231,7 +314,7 @@ def make_loader(X: np.ndarray, Y: np.ndarray, batch_size: int = 64, shuffle: boo
 
 
 def load_processed_dataset(batch_size: int = 64) -> dict:
-    """تُستخدم فقط في سكربتات التدريب والتقييم الأوفلاين (00_eda, 01_train_offline)."""
+    """Load and preprocess offline NinaPro DB5 splits for training and evaluation scripts (00_eda, 01_train_offline)."""
     set_seed(SEED)
     ensure_dirs()
 
